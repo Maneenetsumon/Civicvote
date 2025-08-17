@@ -14,10 +14,17 @@
 (define-constant ERR_NOT_DELEGATED (err u112))
 (define-constant ERR_INVALID_DELEGATION (err u113))
 (define-constant ERR_DELEGATION_EXPIRED (err u114))
+(define-constant ERR_AMENDMENT_NOT_FOUND (err u115))
+(define-constant ERR_AMENDMENT_CLOSED (err u116))
+(define-constant ERR_CANNOT_AMEND_FINALIZED (err u117))
+(define-constant ERR_INVALID_AMENDMENT_TYPE (err u118))
+(define-constant ERR_AMENDMENT_ALREADY_APPLIED (err u119))
+(define-constant ERR_NOT_AMENDMENT_PROPOSER (err u120))
 
 (define-data-var proposal-counter uint u0)
 (define-data-var total-budget uint u0)
 (define-data-var delegation-counter uint u0)
+(define-data-var amendment-counter uint u0)
 
 (define-map proposals
   { proposal-id: uint }
@@ -89,6 +96,37 @@
     direct-power: uint,
     delegated-power: uint,
     total-power: uint
+  }
+)
+
+(define-map amendments
+  { amendment-id: uint }
+  {
+    proposal-id: uint,
+    amendment-type: (string-ascii 20),
+    original-value: (string-ascii 500),
+    proposed-value: (string-ascii 500),
+    proposer: principal,
+    votes-for: uint,
+    votes-against: uint,
+    start-block: uint,
+    end-block: uint,
+    status: (string-ascii 20),
+    applied-block: (optional uint)
+  }
+)
+
+(define-map amendment-votes
+  { amendment-id: uint, voter: principal }
+  { vote: bool, block-height: uint }
+)
+
+(define-map proposal-amendment-history
+  { proposal-id: uint }
+  {
+    amendment-count: uint,
+    amendment-ids: (list 20 uint),
+    last-amendment-block: uint
   }
 )
 
@@ -564,3 +602,207 @@
 (define-read-only (get-voting-power-snapshot (proposal-id uint) (voter principal))
   (map-get? voting-power-snapshots { proposal-id: proposal-id, voter: voter })
 )
+
+(define-public (propose-amendment 
+  (proposal-id uint)
+  (amendment-type (string-ascii 20))
+  (original-value (string-ascii 500))
+  (proposed-value (string-ascii 500))
+  (voting-duration uint)
+)
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+      (citizen-data (unwrap! (map-get? citizen-registry { citizen: tx-sender }) ERR_NOT_AUTHORIZED))
+      (amendment-id (+ (var-get amendment-counter) u1))
+      (history (default-to 
+                 { amendment-count: u0, amendment-ids: (list), last-amendment-block: u0 }
+                 (map-get? proposal-amendment-history { proposal-id: proposal-id })))
+    )
+    (asserts! (get registered citizen-data) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status proposal) "active") ERR_CANNOT_AMEND_FINALIZED)
+    (asserts! (<= stacks-block-height (get end-block proposal)) ERR_VOTING_CLOSED)
+    (asserts! (or 
+                (is-eq amendment-type "title")
+                (or (is-eq amendment-type "description")
+                    (or (is-eq amendment-type "budget")
+                        (is-eq amendment-type "category"))))
+              ERR_INVALID_AMENDMENT_TYPE)
+    
+    (map-set amendments
+      { amendment-id: amendment-id }
+      {
+        proposal-id: proposal-id,
+        amendment-type: amendment-type,
+        original-value: original-value,
+        proposed-value: proposed-value,
+        proposer: tx-sender,
+        votes-for: u0,
+        votes-against: u0,
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height voting-duration),
+        status: "active",
+        applied-block: none
+      }
+    )
+    
+    (map-set proposal-amendment-history
+      { proposal-id: proposal-id }
+      {
+        amendment-count: (+ (get amendment-count history) u1),
+        amendment-ids: (unwrap-panic (as-max-len? 
+                        (append (get amendment-ids history) amendment-id) 
+                        u20)),
+        last-amendment-block: stacks-block-height
+      }
+    )
+    
+    (var-set amendment-counter amendment-id)
+    (ok amendment-id)
+  )
+)
+
+(define-public (vote-on-amendment (amendment-id uint) (vote-for bool))
+  (let
+    (
+      (amendment (unwrap! (map-get? amendments { amendment-id: amendment-id }) ERR_AMENDMENT_NOT_FOUND))
+      (citizen-data (unwrap! (map-get? citizen-registry { citizen: tx-sender }) ERR_NOT_AUTHORIZED))
+      (existing-vote (map-get? amendment-votes { amendment-id: amendment-id, voter: tx-sender }))
+    )
+    (asserts! (get registered citizen-data) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
+    (asserts! (is-eq (get status amendment) "active") ERR_AMENDMENT_CLOSED)
+    (asserts! (<= stacks-block-height (get end-block amendment)) ERR_AMENDMENT_CLOSED)
+    
+    (map-set amendment-votes
+      { amendment-id: amendment-id, voter: tx-sender }
+      { vote: vote-for, block-height: stacks-block-height }
+    )
+    
+    (if vote-for
+      (map-set amendments
+        { amendment-id: amendment-id }
+        (merge amendment { votes-for: (+ (get votes-for amendment) u1) })
+      )
+      (map-set amendments
+        { amendment-id: amendment-id }
+        (merge amendment { votes-against: (+ (get votes-against amendment) u1) })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (finalize-amendment (amendment-id uint))
+  (let
+    (
+      (amendment (unwrap! (map-get? amendments { amendment-id: amendment-id }) ERR_AMENDMENT_NOT_FOUND))
+      (proposal (unwrap! (map-get? proposals { proposal-id: (get proposal-id amendment) }) ERR_PROPOSAL_NOT_FOUND))
+    )
+    (asserts! (> stacks-block-height (get end-block amendment)) ERR_AMENDMENT_CLOSED)
+    (asserts! (is-eq (get status amendment) "active") ERR_AMENDMENT_CLOSED)
+    
+    (if (> (get votes-for amendment) (get votes-against amendment))
+      (begin
+        (map-set amendments
+          { amendment-id: amendment-id }
+          (merge amendment { 
+            status: "approved",
+            applied-block: (some stacks-block-height)
+          })
+        )
+        (ok true)
+      )
+      (begin
+        (map-set amendments
+          { amendment-id: amendment-id }
+          (merge amendment { status: "rejected" })
+        )
+        (ok true)
+      )
+    )
+  )
+)
+
+
+
+(define-public (withdraw-amendment (amendment-id uint))
+  (let
+    (
+      (amendment (unwrap! (map-get? amendments { amendment-id: amendment-id }) ERR_AMENDMENT_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get proposer amendment)) ERR_NOT_AMENDMENT_PROPOSER)
+    (asserts! (is-eq (get status amendment) "active") ERR_AMENDMENT_CLOSED)
+    
+    (map-set amendments
+      { amendment-id: amendment-id }
+      (merge amendment { status: "withdrawn" })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-amendment (amendment-id uint))
+  (map-get? amendments { amendment-id: amendment-id })
+)
+
+(define-read-only (get-amendment-vote (amendment-id uint) (voter principal))
+  (map-get? amendment-votes { amendment-id: amendment-id, voter: voter })
+)
+
+(define-read-only (get-proposal-amendment-history (proposal-id uint))
+  (map-get? proposal-amendment-history { proposal-id: proposal-id })
+)
+
+(define-read-only (get-amendment-count)
+  (var-get amendment-counter)
+)
+
+(define-read-only (get-amendment-results (amendment-id uint))
+  (let
+    (
+      (amendment (map-get? amendments { amendment-id: amendment-id }))
+    )
+    (if (is-some amendment)
+      (let
+        (
+          (amend-data (unwrap-panic amendment))
+          (total-votes (+ (get votes-for amend-data) (get votes-against amend-data)))
+        )
+        (some {
+          amendment-id: amendment-id,
+          proposal-id: (get proposal-id amend-data),
+          votes-for: (get votes-for amend-data),
+          votes-against: (get votes-against amend-data),
+          total-votes: total-votes,
+          status: (get status amend-data),
+          amendment-type: (get amendment-type amend-data)
+        })
+      )
+      none
+    )
+  )
+)
+
+(define-read-only (is-amendment-active (amendment-id uint))
+  (let
+    (
+      (amendment (map-get? amendments { amendment-id: amendment-id }))
+    )
+    (if (is-some amendment)
+      (let
+        (
+          (amend-data (unwrap-panic amendment))
+        )
+        (and 
+          (is-eq (get status amend-data) "active")
+          (<= stacks-block-height (get end-block amend-data))
+        )
+      )
+      false
+    )
+  )
+)
+
+
+
